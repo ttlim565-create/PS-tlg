@@ -11,7 +11,7 @@
   DEAL_* / ERROR_*  两档阈值 (MIN_DISCOUNT / MIN_MARKET)；REF_RATIO 原价佐证比例
   TG_TOKEN / TG_CHAT  Telegram 通知
 """
-import csv, json, os, re, statistics, time, urllib.parse, urllib.request
+import csv, json, os, re, statistics, time, urllib.error, urllib.parse, urllib.request
 from playwright.sync_api import sync_playwright
 
 # ================= 配置 =================
@@ -96,6 +96,7 @@ ACCESSORY_WORDS = ["lid", "cover", "cap only", "spare", "replacement", "sticker"
                    "bracket", "tripod", "selfie", "housing", "filter", "lens cap", "memory card", "sd card",
                    "microsd", "backpack", "sleeve", "carrying", "grip", "handle", "clamp", "suction",
                    "ear tips", "earpads", "ear pads", "silicone", "keycap", "decal", "wrap",
+                   "game", "games", "cartridge", "dlc", "amiibo", "eshop", "gift card", "voucher", "gun",
                    "盖", "配件", "贴纸", "替换", "单拍", "补差", "邮费", "运费", "postage", "shipping fee"]
 # 弱配件词: 很多主商品也会带(如"充电宝自带线")，只在标题前6个词里出现才算配件
 WEAK_ACCESSORY_WORDS = ["cable", "charger", "adapter", "battery", "batteries", "stand", "band", "clip",
@@ -700,7 +701,7 @@ def classify(price, market):
 # ================= AI 核验 (可选: 配了 API key 才启用) =================
 AI_PROVIDER = "gemini" if os.getenv("GEMINI_API_KEY") else ("anthropic" if os.getenv("ANTHROPIC_API_KEY") else "")
 AI_MODEL = os.getenv("AI_MODEL", "gemini-flash-lite-latest" if AI_PROVIDER == "gemini" else "claude-haiku-5-5")
-AI_MAX_CALLS = int(_f("AI_MAX_CALLS", "30"))   # 每次运行最多核验多少个(控制额度)
+AI_MAX_CALLS = int(_f("AI_MAX_CALLS", "20"))   # 每次运行最多核验多少个(控制额度)
 AI_CACHE_FILE = "ai_cache.json"
 AI_CACHE = {}
 _ai_calls = 0
@@ -778,13 +779,22 @@ def ai_verify(item, price, core, cfg_min_discount):
     if _ai_calls >= AI_MAX_CALLS:
         return {"error": "本次运行AI核验额度用完"}
     refs = [r for r in core if r["id"] != key]
-    refs.sort(key=lambda r: r["list_price"])
-    if len(refs) > 25:  # 均匀抽样，保证价位分布
-        step = len(refs) / 25.0
-        refs = [refs[int(i * step)] for i in range(25)]
+    toks = lambda x: set(re.findall(r"[a-z0-9]+", norm_title(x)))
+    mine = toks(item["name"])
+    # 按标题相似度挑最像的40个(同型号的才会排在前面)，让AI更容易凑够同款
+    refs.sort(key=lambda r: (-len(mine & toks(r["name"])) / max(1, len(mine | toks(r["name"]))), r["list_price"]))
+    refs = refs[:40]
     _ai_calls += 1
     try:
-        out = _parse_json(_ai_call(ai_prompt(item, price, refs)))
+        for attempt in (1, 2):
+            try:
+                reply = _ai_call(ai_prompt(item, price, refs))
+                break
+            except urllib.error.HTTPError as e:
+                if attempt == 2 or e.code not in (429, 500, 502, 503, 504):
+                    raise
+                time.sleep(8)
+        out = _parse_json(reply)
         time.sleep(4)  # 免费额度有每分钟次数限制
         if not isinstance(out, dict):
             raise ValueError("返回不是JSON")
@@ -898,7 +908,9 @@ def flip_alert(it, price, market, share, ncl, core, note, prior, seen, kw):
     ai = ai_verify(it, price, core, FLIP_MIN_DISCOUNT)
     if ai is not None:
         if "error" in ai:
-            note = (note + "; " if note else "") + "⚠️" + ai["error"] + "，未经AI核验"
+            print("  AI不可用，先不推，下一轮重试:", it["name"][:36], "-", ai["error"])
+            seen.pop(it["id"], None)
+            return False
         elif not ai["ok"]:
             print("  AI否决:", it["name"][:40], "-", ai["why"])
             return False
@@ -966,7 +978,7 @@ def scan(page, platform, kw, seen, min_market):
         shown = (1 - i["list_price"] / i["was"]) if i.get("was") else 0
         if i["list_price"] <= market * (1 - loosest["min_discount"]) or shown >= loosest["min_discount"]:
             cands.append(i)
-    cands.sort(key=lambda i: i["list_price"])
+    cands.sort(key=lambda i: i["list_price"] - market)  # 省得最多(绝对金额)的先核验，便宜的杂物排后面
     print(f"[{platform}] '{kw}' 同款{len(core)}个，常见价 {market:.2f}(占{share:.0%})，候选 {len(cands)} 个")
     for it in cands[:MAX_DETAIL_CHECKS]:
         it["kw"] = kw
@@ -1000,7 +1012,9 @@ def scan(page, platform, kw, seen, min_market):
             ai = ai_verify(it, price, core, loosest["min_discount"])
             if ai is not None:
                 if "error" in ai:
-                    note = (note + "; " if note else "") + "⚠️" + ai["error"] + "，未经AI核验"
+                    print("  AI不可用，先不推，下一轮重试:", it["name"][:36], "-", ai["error"])
+                    seen.pop(it["id"], None)
+                    continue
                 elif not ai["ok"]:
                     print("  AI否决:", it["name"][:40], "-", ai["why"])
                     continue
