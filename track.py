@@ -25,6 +25,8 @@ SKIP_HOSTS = ("google", "facebook", "doubleclick", "analytics", "gtag", "hotjar"
 # 注意: 这些页面格式没有实测过，用 --probe 能看到抓到了什么，不对的话改这里。
 CARRIERS = [
     (r"^SPX", "Shopee Express", "https://spx.com.my/track?{n}"),
+    (r"^\d{16}$", "DHL eCommerce", "https://www.dhl.com/my-en/home/tracking/tracking-ecommerce.html?tracking-id={n}"),
+    (r"^\d{10}$", "DHL Express", "https://www.dhl.com/my-en/home/tracking/tracking-express.html?submit=1&tracking-id={n}"),
     (r"^NV", "Ninja Van", "https://www.ninjavan.co/en-my/tracking?id={n}"),
 ]
 FALLBACK = ("17TRACK 自动识别", "https://t.17track.net/en#nums={n}")
