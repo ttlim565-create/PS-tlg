@@ -56,6 +56,15 @@ PLATFORM_KW = {
     "urbanrepublic": r"iphone|ipad|macbook|apple|airpods|samsung galaxy|xiaomi|pixel|dji|gopro|sony wh|bose|jbl|anker|baseus|ugreen|redmi|logitech",
 }
 MAX_RUN_MIN = _f("MAX_RUN_MIN", "25")
+# 估价方式: cluster = 取「最多人卖的那个价位」(±10%内聚成一堆，堆里的中位价)；median = 所有同款的中位数
+PRICE_BASIS = os.getenv("PRICE_BASIS", "cluster")
+# 二手转卖(只对二手站生效): 买入价 <= 常见价*(1-FLIP_MIN_DISCOUNT)才进候选；预计利润和利润率达标才推送
+FLIP_MIN_DISCOUNT = _f("FLIP_MIN_DISCOUNT", "0.20")
+FLIP_MIN_PROFIT = _f("FLIP_MIN_PROFIT", "80")      # 预计利润至少 RM
+FLIP_MIN_MARGIN = _f("FLIP_MIN_MARGIN", "0.25")    # 利润率(利润/买入价)至少
+RESALE_FEE = _f("RESALE_FEE_PCT", "3") / 100.0     # 转卖平台/支付手续费
+RESALE_COST = _f("RESALE_COST_RM", "15")           # 运费/包装/杂费
+AI_WEB = os.getenv("AI_WEB", "1") != "0"           # 让AI联网查官方售价(仅 Gemini，可能受额度限制)
 BRANDS = _kw("BRANDS", "apple,iphone,ipad,macbook,airpods,samsung,sony,playstation,nintendo,xbox,microsoft,"
              "dyson,bose,jbl,anker,gopro,dji,canon,nikon,fujifilm,logitech,razer,asus,lenovo,hp,dell,acer,msi,"
              "lg,philips,xiaomi,redmi,poco,huawei,honor,oppo,vivo,realme,google,pixel,garmin,fitbit,steam,valve,panasonic,"
@@ -748,8 +757,8 @@ Reference listings from the same search (index: title — price):
 {lines}
 
 Answer ONLY with JSON:
-{{"is_main_product": true/false,   // false if accessory, case, part, dummy/fake/replica/display model, broken/for parts (e.g. Malay "rosak"), rental, bundle sold without the main item, or the title doesn't clearly name the real product
- "problem": "none|accessory|dummy_or_fake|broken_or_parts|rental|unclear",
+{{"is_main_product": true/false,   // false if accessory, case, part, dummy/fake/replica/display model, broken/for parts (e.g. Malay "rosak"), rental ("sewa"), iCloud/Google/network locked or IMEI blacklisted, deposit/booking-only listing, bundle sold without the main item, or the title doesn't clearly name the real product
+ "problem": "none|accessory|dummy_or_fake|broken_or_parts|rental|locked_or_blacklisted|deposit_only|unclear",
  "condition": "new|used|refurbished|unknown",
  "model": "brand + exact model + key spec (storage/size/wattage/generation)",
  "same_model_indices": [indices of reference listings that are the EXACT same model AND same key spec AND same condition as the candidate],
@@ -789,14 +798,135 @@ def ai_verify(item, price, core, cfg_min_discount):
         elif len(prices) < 3:
             res["why"] = f"AI找到的同型号同规格参照不足3个({len(prices)}个)，无法可靠比价"
         else:
-            res["market"] = statistics.median(prices)
-            res["ok"] = (1 - price / res["market"]) >= cfg_min_discount
-            if not res["ok"]:
-                res["why"] = f"按AI确认的同款中位价{res['market']:.0f}，折扣不够"
+            cp, share, ncl = market_price(prices)
+            res.update(market=cp, share=share, ncl=ncl)
+            if ncl < 3 or share < 0.4:
+                res["why"] = f"同款价格太分散(最常见价位RM{cp:.0f}只占{share:.0%}/{ncl}个)，无法可靠估价"
+            else:
+                res["ok"] = (1 - price / cp) >= cfg_min_discount
+                if not res["ok"]:
+                    res["why"] = f"按AI确认的同款常见价{cp:.0f}，折扣不够"
     except Exception as e:
         return {"error": f"AI核验失败: {str(e)[:80]}"}
     AI_CACHE[key] = {"t": time.time(), "price": price, "res": res}
     return res
+
+
+def consensus_price(prices, tol=0.10):
+    """最多人卖的价位: 以每个价格为中心看 ±tol 范围内有多少个，取最多的那一堆(并列取低价那堆，保守)，堆里的中位价。
+    例: 100个同款里80个在80元上下、20个在100元 -> 80。返回 (价格, 该堆占比, 该堆个数)"""
+    ps = sorted(p for p in prices if p and p > 0)
+    if not ps:
+        return None, 0.0, 0
+    best = None
+    for c in ps:
+        members = [p for p in ps if c * (1 - tol) <= p <= c * (1 + tol)]
+        key = (len(members), -c)
+        if best is None or key > best[0]:
+            best = (key, members)
+    mem = best[1]
+    return statistics.median(mem), len(mem) / len(ps), len(mem)
+
+
+def market_price(prices):
+    if PRICE_BASIS == "median":
+        ps = [p for p in prices if p > 0]
+        return statistics.median(ps), 1.0, len(ps)
+    return consensus_price(prices)
+
+
+def flip_calc(buy, resale, official):
+    """返回 (预计转卖价, 预计利润, 利润率, 备注)。官方价可信时(不低于常见价的一半)，二手转卖价最多按官方价的90%算"""
+    note = ""
+    if official and official >= resale * 0.5:
+        cap = official * 0.9
+        if resale > cap:
+            resale, note = cap, f"二手常见价高于官方价的9成，转卖价按官方价9成RM{cap:.0f}保守估算"
+    elif official:
+        note = f"AI查到的官方价RM{official:.0f}明显低于二手常见价，可能查错，未采用"
+    profit = resale * (1 - RESALE_FEE) - RESALE_COST - buy
+    return resale, profit, (profit / buy if buy else 0), note
+
+
+def official_price(model):
+    """让AI联网(Google Search grounding)查这个型号在马来西亚的官方售价。返回 (价格RM或None, 来源链接, 备注)。
+    只有 Gemini 支持；失败返回 (None,'','')；结果缓存7天"""
+    global _ai_calls
+    if not (AI_PROVIDER == "gemini" and AI_WEB and model):
+        return None, "", ""
+    key = "official:" + model.lower()
+    c = AI_CACHE.get(key)
+    if c and time.time() - c["t"] < 7 * 86400:
+        return c["res"]
+    if _ai_calls >= AI_MAX_CALLS:
+        return None, "", ""
+    _ai_calls += 1
+    prompt = (f"Use web search. Find the official retail (launch/list) price in Malaysian Ringgit (RM) of this exact product: {model}. "
+              "Prefer the brand's official Malaysian website or a major authorized Malaysian retailer. If it is not sold officially in Malaysia, "
+              "convert nothing: return null. Reply ONLY with JSON: "
+              '{"official_price_rm": number or null, "source_url": "url or empty", "note": "short note in Chinese"}')
+    try:
+        body = {"contents": [{"parts": [{"text": prompt}]}], "tools": [{"google_search": {}}],
+                "generationConfig": {"temperature": 0}}
+        req = urllib.request.Request(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{AI_MODEL}:generateContent",
+            json.dumps(body).encode(), {"Content-Type": "application/json", "x-goog-api-key": os.environ["GEMINI_API_KEY"]})
+        data = json.load(urllib.request.urlopen(req, timeout=90))
+        cand = data["candidates"][0]
+        text = "".join(p.get("text", "") for p in cand["content"]["parts"])
+        out = _parse_json(text) or {}
+        src = out.get("source_url") or ""
+        if not src:
+            chunks = (cand.get("groundingMetadata") or {}).get("groundingChunks") or []
+            src = next((c2["web"]["uri"] for c2 in chunks if c2.get("web", {}).get("uri")), "")
+        price = out.get("official_price_rm")
+        res = (float(price) if isinstance(price, (int, float)) and price > 0 else None, src, str(out.get("note", ""))[:60])
+        time.sleep(4)
+    except Exception as e:
+        print("  官方价查询失败:", str(e)[:80])
+        return None, "", ""
+    AI_CACHE[key] = {"t": time.time(), "res": list(res), "price": 0}
+    return res
+
+
+def flip_alert(it, price, market, share, ncl, core, note, prior, seen, kw):
+    """二手转卖: 买入价明显低于同款最常见价 -> 算预计利润。返回是否已推送"""
+    disc = 1 - price / market
+    if disc < FLIP_MIN_DISCOUNT:
+        return False
+    model = kw
+    ai = ai_verify(it, price, core, FLIP_MIN_DISCOUNT)
+    if ai is not None:
+        if "error" in ai:
+            note = (note + "; " if note else "") + "⚠️" + ai["error"] + "，未经AI核验"
+        elif not ai["ok"]:
+            print("  AI否决:", it["name"][:40], "-", ai["why"])
+            return False
+        else:
+            market, share, ncl, model = ai["market"], ai["share"], ai["ncl"], ai["model"] or kw
+            disc = 1 - price / market
+            note = (note + "; " if note else "") + f"AI核验✅ {ai['model']} | {ai['cond']}"
+    else:
+        note = (note + "; " if note else "") + "未经AI核验(没配API key)，型号可能对不上"
+    official, src, onote = official_price(model) if ai and "error" not in ai else (None, "", "")
+    resale, profit, margin, cap_note = flip_calc(price, market, official)
+    if profit < FLIP_MIN_PROFIT or margin < FLIP_MIN_MARGIN:
+        print(f"  利润不够: {it['name'][:36]} 买{price:.0f} 预计利润{profit:.0f}({margin:.0%})")
+        return False
+    if disc >= 0.70:
+        note = (note + "; " if note else "") + "低得异常，疑似占位价/骗局/故障机，务必当面验货"
+    off = f"官方售价(AI联网查): RM{official:.0f}  来源: {src or '无'}" if official else "官方售价: 未查到(没启用联网或查询失败)"
+    if cap_note:
+        note = (note + "; " if note else "") + cap_note
+    notify(f"💰 FLIP | {it['platform']}\n{it['name'][:80]}\n"
+           f"买入 RM{price:.0f} | 同款二手最常见价 RM{market:.0f}（{ncl}个集中在此价位，占同款{share:.0%}）\n"
+           f"{off}\n"
+           f"预计转卖 RM{resale:.0f}，扣手续费{RESALE_FEE:.0%}和杂费RM{RESALE_COST:.0f}后，预计利润 RM{profit:.0f}（{margin:.0%}）\n"
+           f"{history_line(prior.get(it['id']), price)}\n{note}\n{it['url']}")
+    mark(seen, it["id"], True)
+    save_deal([time.strftime("%F %T"), it["platform"], it["name"], round(price, 2), round(market, 2),
+               f"利润{profit:.0f}", note, it["url"]])
+    return True
 
 
 def scan(page, platform, kw, seen, min_market):
@@ -814,23 +944,30 @@ def scan(page, platform, kw, seen, min_market):
     if len(core) < MIN_MATCH:
         print(f"[{platform}] '{kw}' 同款品牌商品太少({len(core)}/{MIN_MATCH})，无法可靠比价，跳过")
         return
-    market = statistics.median([i["list_price"] for i in core])
+    market, share, ncl = market_price([i["list_price"] for i in core])
     loosest = PROFILES[-1]
     for cfg in PROFILES:
         if cfg["min_discount"] < loosest["min_discount"]:
             loosest = cfg
     if market < min_market:
-        print(f"[{platform}] '{kw}' 同款中位价 {market:.2f} 太低，跳过")
+        print(f"[{platform}] '{kw}' 同款常见价 {market:.2f} 太低，跳过")
         return
+    base_note = "" if share >= 0.5 else f"同款价格较分散(最常见价位只占{share:.0%})"
     cands = []
     for i in same:
-        if is_seen(seen, i["id"]) or not ref_check(i, market, loosest)[0]:
+        if is_seen(seen, i["id"]):
+            continue
+        if used:  # 二手: 只看价格比常见价低多少，没有「原价」可比
+            if i["list_price"] <= market * (1 - FLIP_MIN_DISCOUNT):
+                cands.append(i)
+            continue
+        if not ref_check(i, market, loosest)[0]:
             continue
         shown = (1 - i["list_price"] / i["was"]) if i.get("was") else 0
         if i["list_price"] <= market * (1 - loosest["min_discount"]) or shown >= loosest["min_discount"]:
             cands.append(i)
     cands.sort(key=lambda i: i["list_price"])
-    print(f"[{platform}] '{kw}' 同款{len(core)}个，中位价 {market:.2f}，候选 {len(cands)} 个")
+    print(f"[{platform}] '{kw}' 同款{len(core)}个，常见价 {market:.2f}(占{share:.0%})，候选 {len(cands)} 个")
     for it in cands[:MAX_DETAIL_CHECKS]:
         it["kw"] = kw
         price, note = detail(page, it)
@@ -841,14 +978,20 @@ def scan(page, platform, kw, seen, min_market):
         if used and price <= max(10, 0.03 * market):
             print("  跳过(二手占位价):", it["name"][:40], price)
             continue
-        if used:
-            note = (note + "; " if note else "") + "二手/个人卖家，低价可能是占位价或骗局，务必当面验货再付款"
+        if base_note:
+            note = (note + "; " if note else "") + base_note
         if it["id"] not in prior and it["id"] in HISTORY and platform != "amazon":
             prior[it["id"]] = dict(HISTORY[it["id"]])
         record_price(it["id"], price)
-        cfg, disc = classify(price, market)
+        if used:
+            note = (note + "; " if note else "") + "二手/个人卖家，务必当面验货再付款"
+            flip_alert(it, price, market, share, ncl, core, note, prior, seen, kw)
+            time.sleep(2)
+            continue
+        mkt = market  # 每个商品单独用自己的同款价，不互相影响
+        cfg, disc = classify(price, mkt)
         if cfg:
-            ok, ref_note = ref_check(it, market, cfg)
+            ok, ref_note = ref_check(it, mkt, cfg)
             if not ok:
                 print("  跳过:", it["name"][:40], "-", ref_note)
                 continue
@@ -861,21 +1004,21 @@ def scan(page, platform, kw, seen, min_market):
                 elif not ai["ok"]:
                     print("  AI否决:", it["name"][:40], "-", ai["why"])
                     continue
-                else:  # 用AI确认的同款中位价重新分档
-                    market = ai["market"]
-                    cfg, disc = classify(price, market)
+                else:  # 用AI确认的同款常见价重新分档
+                    mkt = ai["market"]
+                    cfg, disc = classify(price, mkt)
                     if not cfg:
                         print("  AI复核后折扣不够:", it["name"][:40])
                         continue
                     typ = f"，AI估价约{ai['typ']:.0f}(仅供参考，可能不准)" if isinstance(ai.get("typ"), (int, float)) else ""
                     note = (note + "; " if note else "") + f"AI核验✅ {ai['model']} | {ai['cond']} | 同款{ai['n']}个{typ}"
             notify(f"{cfg['icon']} {cfg['title']} | {it['platform']}\n{it['name'][:80]}\n"
-                   f"价格 {price:.2f} (同款中位 {market:.2f}，便宜 {disc:.0%})\n"
+                   f"价格 {price:.2f} (同款常见价 {mkt:.2f}，便宜 {disc:.0%})\n"
                    f"{history_line(prior.get(it['id']), price)}\n"
                    f"{note}\n{it['url']}")
             mark(seen, it["id"], True)
             save_deal([time.strftime("%F %T"), it["platform"], it["name"], round(price, 2),
-                       round(market, 2), f"{disc:.0%}", note, it["url"]])
+                       round(mkt, 2), f"{disc:.0%}", note, it["url"]])
         time.sleep(2)
 
 

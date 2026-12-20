@@ -50,6 +50,15 @@ jobs:
           FASHION_OFFER_DISCOUNT: "0.80"  # 比标注原价便宜 80% 以上 = OFFER(Zalora 的原价常虚高，60-79% 是日常促销)
           FASHION_ERROR_DISCOUNT: "0.90"  # 90% 以上 = PRICE ERROR
           FASHION_MIN_PRICE: "100"        # 原价 100 以上的才看
+          # 估价: cluster = 取「最多人卖的价位」(例如100个里80个卖80、20个卖100 -> 80)；改 median 则取中位数
+          PRICE_BASIS: "cluster"
+          # 二手转卖(Mudah): 买入价比同款常见价低 20% 以上才看，预计利润 >= RM80 且利润率 >= 25% 才推送
+          FLIP_MIN_DISCOUNT: "0.20"
+          FLIP_MIN_PROFIT: "80"
+          FLIP_MIN_MARGIN: "0.25"
+          RESALE_FEE_PCT: "3"       # 转卖手续费 %
+          RESALE_COST_RM: "15"      # 运费/杂费 RM
+          AI_WEB: "1"               # 让AI联网查官方售价(只有 Gemini；失败会自动跳过，不影响推送)
           ERROR_MIN_DISCOUNT: "0.70"  # 价格错误: 比同款中位价便宜 70% 以上
           DEAL_MIN_DISCOUNT: "0.55"   # 普通优惠: 便宜 55% 以上
           HIGH_MIN_MARKET: "100"      # 高单价: 同款中位价低于 100 不看
