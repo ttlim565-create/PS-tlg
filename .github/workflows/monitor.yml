@@ -31,6 +31,7 @@ jobs:
           path: |
             seen.json
             history.json
+            ai_cache.json
           key: seen-${{ github.run_id }}
           restore-keys: seen-
 
@@ -46,13 +47,15 @@ jobs:
           KEYWORDS_LOW: "anker power bank,anker charger,baseus charger,ugreen charger,xiaomi redmi buds,xiaomi smart band,jbl go,jbl flip,logitech mouse,logitech keyboard,sandisk ssd,kingston ssd,tp-link router,philips shaver,tefal air fryer"
           # 品牌服饰(Zalora): 没有同款可比，对比商品标注的原价
           KEYWORDS_FASHION: "gucci,prada,louis vuitton,burberry,versace,coach,michael kors,kate spade,tory burch,ralph lauren,calvin klein,tommy hilfiger,longchamp,furla,nike,adidas,new balance"
-          FASHION_OFFER_DISCOUNT: "0.60"  # 比标注原价便宜 60% 以上 = OFFER
-          FASHION_ERROR_DISCOUNT: "0.85"  # 85% 以上 = PRICE ERROR
+          FASHION_OFFER_DISCOUNT: "0.80"  # 比标注原价便宜 80% 以上 = OFFER(Zalora 的原价常虚高，60-79% 是日常促销)
+          FASHION_ERROR_DISCOUNT: "0.90"  # 90% 以上 = PRICE ERROR
           FASHION_MIN_PRICE: "100"        # 原价 100 以上的才看
           ERROR_MIN_DISCOUNT: "0.70"  # 价格错误: 比同款中位价便宜 70% 以上
           DEAL_MIN_DISCOUNT: "0.55"   # 普通优惠: 便宜 55% 以上
           HIGH_MIN_MARKET: "100"      # 高单价: 同款中位价低于 100 不看
           LOW_MIN_MARKET: "20"        # 低价位品牌: 同款中位价低于 20 不看
           MAX_RUN_MIN: "25"           # 单次最多跑 25 分钟，关键词随机轮换
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}        # 可选: 配了才启用AI核验(Gemini有免费额度)
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}  # 可选: 或用 Claude API
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT: ${{ secrets.TG_CHAT }}

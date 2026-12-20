@@ -688,6 +688,117 @@ def classify(price, market):
     return None, disc
 
 
+# ================= AI 核验 (可选: 配了 API key 才启用) =================
+AI_PROVIDER = "gemini" if os.getenv("GEMINI_API_KEY") else ("anthropic" if os.getenv("ANTHROPIC_API_KEY") else "")
+AI_MODEL = os.getenv("AI_MODEL", "gemini-flash-lite-latest" if AI_PROVIDER == "gemini" else "claude-haiku-5-5")
+AI_MAX_CALLS = int(_f("AI_MAX_CALLS", "30"))   # 每次运行最多核验多少个(控制额度)
+AI_CACHE_FILE = "ai_cache.json"
+AI_CACHE = {}
+_ai_calls = 0
+
+
+def load_ai_cache():
+    if os.path.exists(AI_CACHE_FILE):
+        try:
+            AI_CACHE.update(json.load(open(AI_CACHE_FILE)))
+        except Exception:
+            pass
+
+
+def save_ai_cache():
+    cutoff = time.time() - 2 * 86400
+    for k in [k for k, v in AI_CACHE.items() if v["t"] < cutoff]:
+        del AI_CACHE[k]
+    json.dump(AI_CACHE, open(AI_CACHE_FILE, "w"), ensure_ascii=False)
+
+
+def _ai_call(prompt):
+    """调用大模型，返回文本。Gemini(有免费额度) 或 Anthropic。"""
+    if AI_PROVIDER == "gemini":
+        body = {"contents": [{"parts": [{"text": prompt}]}],
+                "generationConfig": {"temperature": 0, "responseMimeType": "application/json"}}
+        req = urllib.request.Request(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{AI_MODEL}:generateContent",
+            json.dumps(body).encode(), {"Content-Type": "application/json", "x-goog-api-key": os.environ["GEMINI_API_KEY"]})
+        data = json.load(urllib.request.urlopen(req, timeout=60))
+        return data["candidates"][0]["content"]["parts"][0]["text"]
+    body = {"model": AI_MODEL, "max_tokens": 700, "temperature": 0, "messages": [{"role": "user", "content": prompt}]}
+    req = urllib.request.Request("https://api.anthropic.com/v1/messages", json.dumps(body).encode(),
+                                 {"Content-Type": "application/json", "x-api-key": os.environ["ANTHROPIC_API_KEY"],
+                                  "anthropic-version": "2023-06-01"})
+    data = json.load(urllib.request.urlopen(req, timeout=60))
+    return data["content"][0]["text"]
+
+
+def _parse_json(text):
+    text = (text or "").strip()
+    text = re.sub(r"^```(?:json)?|```$", "", text, flags=re.M).strip()
+    try:
+        return json.loads(text)
+    except Exception:
+        m = re.search(r"\{.*\}", text, re.S)
+        return json.loads(m.group(0)) if m else None
+
+
+def ai_prompt(item, price, refs):
+    lines = "\n".join(f"{i}: {r['name'][:90]} — RM{r['list_price']:.0f}" for i, r in enumerate(refs))
+    return f"""You verify price alerts for an online-shopping deal monitor in Malaysia. Be strict and literal; never guess.
+Candidate listing: "{item['name'][:160]}" — RM{price:.2f} on {item['platform']}.
+Reference listings from the same search (index: title — price):
+{lines}
+
+Answer ONLY with JSON:
+{{"is_main_product": true/false,   // false if accessory, case, part, dummy/fake/replica/display model, broken/for parts (e.g. Malay "rosak"), rental, bundle sold without the main item, or the title doesn't clearly name the real product
+ "problem": "none|accessory|dummy_or_fake|broken_or_parts|rental|unclear",
+ "condition": "new|used|refurbished|unknown",
+ "model": "brand + exact model + key spec (storage/size/wattage/generation)",
+ "same_model_indices": [indices of reference listings that are the EXACT same model AND same key spec AND same condition as the candidate],
+ "typical_price_rm": number or null,   // your rough guess of the usual Malaysian price for this exact item; may be wrong
+ "reason": "one short sentence in Chinese"}}"""
+
+
+def ai_verify(item, price, core, cfg_min_discount):
+    """返回 None(没启用) / {"ok","why","market","n","model","typ","cond"} / {"error":...}"""
+    global _ai_calls
+    if not AI_PROVIDER:
+        return None
+    key = item["id"]
+    c = AI_CACHE.get(key)
+    if c and abs(c["price"] - price) < 0.5 and time.time() - c["t"] < 86400:
+        return c["res"]
+    if _ai_calls >= AI_MAX_CALLS:
+        return {"error": "本次运行AI核验额度用完"}
+    refs = [r for r in core if r["id"] != key]
+    refs.sort(key=lambda r: r["list_price"])
+    if len(refs) > 25:  # 均匀抽样，保证价位分布
+        step = len(refs) / 25.0
+        refs = [refs[int(i * step)] for i in range(25)]
+    _ai_calls += 1
+    try:
+        out = _parse_json(_ai_call(ai_prompt(item, price, refs)))
+        time.sleep(4)  # 免费额度有每分钟次数限制
+        if not isinstance(out, dict):
+            raise ValueError("返回不是JSON")
+        idx = [i for i in out.get("same_model_indices", []) if isinstance(i, int) and 0 <= i < len(refs)]
+        prices = sorted(refs[i]["list_price"] for i in idx)
+        res = {"model": str(out.get("model", ""))[:80], "cond": out.get("condition", "unknown"),
+               "typ": out.get("typical_price_rm"), "n": len(prices), "market": None, "ok": False,
+               "why": str(out.get("reason", ""))[:80]}
+        if not out.get("is_main_product", False):
+            res["why"] = f"AI判定非主商品({out.get('problem', '')}): {res['why']}"
+        elif len(prices) < 3:
+            res["why"] = f"AI找到的同型号同规格参照不足3个({len(prices)}个)，无法可靠比价"
+        else:
+            res["market"] = statistics.median(prices)
+            res["ok"] = (1 - price / res["market"]) >= cfg_min_discount
+            if not res["ok"]:
+                res["why"] = f"按AI确认的同款中位价{res['market']:.0f}，折扣不够"
+    except Exception as e:
+        return {"error": f"AI核验失败: {str(e)[:80]}"}
+    AI_CACHE[key] = {"t": time.time(), "price": price, "res": res}
+    return res
+
+
 def scan(page, platform, kw, seen, min_market):
     used = RETAIL.get(platform, {}).get('used', False)
     search, detail = ADAPTERS[platform]
@@ -743,6 +854,21 @@ def scan(page, platform, kw, seen, min_market):
                 continue
             if ref_note:
                 note = (note + "; " if note else "") + ref_note
+            ai = ai_verify(it, price, core, loosest["min_discount"])
+            if ai is not None:
+                if "error" in ai:
+                    note = (note + "; " if note else "") + "⚠️" + ai["error"] + "，未经AI核验"
+                elif not ai["ok"]:
+                    print("  AI否决:", it["name"][:40], "-", ai["why"])
+                    continue
+                else:  # 用AI确认的同款中位价重新分档
+                    market = ai["market"]
+                    cfg, disc = classify(price, market)
+                    if not cfg:
+                        print("  AI复核后折扣不够:", it["name"][:40])
+                        continue
+                    typ = f"，AI估价约{ai['typ']:.0f}(仅供参考，可能不准)" if isinstance(ai.get("typ"), (int, float)) else ""
+                    note = (note + "; " if note else "") + f"AI核验✅ {ai['model']} | {ai['cond']} | 同款{ai['n']}个{typ}"
             notify(f"{cfg['icon']} {cfg['title']} | {it['platform']}\n{it['name'][:80]}\n"
                    f"价格 {price:.2f} (同款中位 {market:.2f}，便宜 {disc:.0%})\n"
                    f"{history_line(prior.get(it['id']), price)}\n"
@@ -815,6 +941,7 @@ def run_round(page, seen):
                 print("出错:", platform, kw, e)
             save_seen(seen)
             save_history()
+            save_ai_cache()
             time.sleep(4)
         done += 1
 
@@ -822,6 +949,8 @@ def run_round(page, seen):
 def main():
     seen = load_seen()
     HISTORY.update(load_history())
+    load_ai_cache()
+    print(f"AI核验: {'已启用 ' + AI_PROVIDER + ' / ' + AI_MODEL if AI_PROVIDER else '未启用(没配API key)'}")
     locale = "en-SG" if PLATFORMS == ["amazon"] else "en-MY"
     with sync_playwright() as p:
         if CI:
