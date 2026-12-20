@@ -41,6 +41,7 @@ jobs:
             python track.py
           fi
         env:
+          DHL_API_KEY: ${{ secrets.DHL_API_KEY }}
           PROBE_NUMBER: ${{ github.event.inputs.probe_number }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}

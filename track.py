@@ -10,7 +10,7 @@
 
 调试: python track.py --probe 单号   (只查询并打印抓到的内容，不读 Telegram，不改状态)
 """
-import hashlib, json, os, re, sys, time, urllib.parse, urllib.request
+import hashlib, json, os, re, sys, time, urllib.error, urllib.parse, urllib.request
 
 import monitor as M
 from playwright.sync_api import sync_playwright
@@ -108,6 +108,22 @@ def poll_commands(state):
 def fetch_raw(page, number):
     """打开快递公司的查询页，收集页面发出的 JSON 响应和页面文字"""
     name, url = carrier_for(number)
+    key = os.environ.get("DHL_API_KEY", "").strip()
+    if name.startswith("DHL") and key:   # DHL 官方免费追踪 API（官网页面在云端是空白的）
+        api = "https://api-eu.dhl.com/track/shipments?trackingNumber=" + urllib.parse.quote(number)
+        try:
+            req = urllib.request.Request(api, headers={"DHL-API-Key": key, "Accept": "application/json"})
+            body = urllib.request.urlopen(req, timeout=30).read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            body = "" if e.code == 404 else None
+            print("  DHL API", e.code)
+            if body is None:
+                return {"carrier": name, "url": api, "json": [], "text": "", "error": True}
+            return {"carrier": name, "url": api, "json": [], "text": "DHL API: tracking number not found"}
+        except Exception as e:
+            print("  DHL API 失败:", str(e)[:80])
+            return {"carrier": name, "url": api, "json": [], "text": "", "error": True}
+        return {"carrier": name, "url": api, "json": [{"url": api, "body": body[:6000]}], "text": ""}
     got = []
 
     def on_resp(resp):
@@ -193,6 +209,8 @@ STATUS_ZH = {"delivered": "✅已签收", "out_for_delivery": "🚚派送中", "
 
 def check(page, number, item, use_ai=True):
     raw = fetch_raw(page, number)
+    if raw.get("error"):
+        return None  # API 临时出错/未配置，下一轮再试
     h = raw_hash(raw)
     if h == item.get("raw") and item.get("found"):
         return None  # 页面内容没变，不重复分析
