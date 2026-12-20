@@ -1,0 +1,48 @@
+name: track-shipments
+
+on:
+  schedule:
+    - cron: "*/20 * * * *"   # 每20分钟读一次 Telegram 消息并查询物流
+  workflow_dispatch:
+    inputs:
+      probe_number:
+        description: "调试: 填一个快递单号，只查询并在日志里打印抓到的内容"
+        required: false
+        default: ""
+
+concurrency:
+  group: track-shipments
+  cancel-in-progress: false
+
+jobs:
+  track:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Playwright
+        run: |
+          pip install playwright
+          playwright install --with-deps chromium
+      - name: Restore tracking state
+        uses: actions/cache@v4
+        with:
+          path: tracking.json
+          key: tracking-${{ github.run_id }}
+          restore-keys: tracking-
+      - name: Run
+        run: |
+          if [ -n "$PROBE_NUMBER" ]; then
+            python track.py --probe "$PROBE_NUMBER"
+          else
+            python track.py
+          fi
+        env:
+          PROBE_NUMBER: ${{ github.event.inputs.probe_number }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT: ${{ secrets.TG_CHAT }}
